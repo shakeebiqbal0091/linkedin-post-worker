@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     publish_timezone: str = "Asia/Karachi"
     publish_hour: int = 10
     publish_minute: int = 0
+    publish_days: str = "mon,wed,fri"
+    scheduler_enabled: bool = True
+    admin_api_key: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",
