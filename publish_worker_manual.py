@@ -3,10 +3,9 @@ import logging
 
 from app.agents.publishing_worker import PublishingWorker
 
-logging.basicConfig(level=logging.INFO)
-
 
 async def main():
+    logging.basicConfig(level=logging.INFO)
     job = await PublishingWorker().run_once(
         idempotency_key="manual-smoke-test", topic="What is an AI Worker?"
     )
@@ -14,4 +13,5 @@ async def main():
     print("\n" + job.content)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

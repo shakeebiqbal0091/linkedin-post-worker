@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -21,3 +22,18 @@ class JobOut(BaseModel):
 
 class PublishNowRequest(BaseModel):
     topic: str | None = Field(default=None, min_length=2, max_length=100)
+
+
+class ResolveAsPublishedRequest(BaseModel):
+    decision: Literal["published"]
+    linkedin_post_id: str = Field(min_length=1)
+
+
+class ResolveAsFailedRequest(BaseModel):
+    decision: Literal["failed"]
+
+
+OutcomeUnknownResolutionRequest = Annotated[
+    ResolveAsPublishedRequest | ResolveAsFailedRequest,
+    Field(discriminator="decision"),
+]

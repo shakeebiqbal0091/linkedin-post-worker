@@ -1,7 +1,11 @@
 
 from functools import lru_cache
+from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.database.paths import configured_database_path, resolve_database_path
 
 
 class Settings(BaseSettings):
@@ -18,6 +22,7 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str = "sqlite:///./linkedin_worker.db"
+    database_path: Path | None = None
 
     # LinkedIn
     linkedin_client_id: str = ""
@@ -43,6 +48,23 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def require_absolute_production_database_path(self) -> "Settings":
+        if self.app_env.casefold() == "production":
+            configured_path = configured_database_path(
+                self.database_url,
+                self.database_path,
+            )
+            if not configured_path.is_absolute():
+                raise ValueError(
+                    "DATABASE_PATH must be absolute in production."
+                )
+        return self
+
+    @property
+    def resolved_database_path(self) -> Path:
+        return resolve_database_path(self.database_url, self.database_path)
 
 
 @lru_cache

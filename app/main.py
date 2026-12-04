@@ -8,12 +8,23 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 
 from app.agents.publishing_worker import PublishingWorker
 from app.config import get_settings
-from app.database.publishing_repository import PublicationStatus
-from app.schemas.job import JobOut, PublishNowRequest
+from app.database.publishing_repository import (
+    InvalidPublicationStateError,
+    PublicationJobNotFoundError,
+    PublicationStatus,
+)
+from app.database.process_lock import SQLiteProcessOwnershipLock
+from app.schemas.job import (
+    JobOut,
+    OutcomeUnknownResolutionRequest,
+    PublishNowRequest,
+    ResolveAsPublishedRequest,
+)
 from app.services.linkedin_service import LinkedInConfigurationError
 from app.services.scheduler import (
     SCHEDULE_JOB_ID,
     build_scheduler,
+    shutdown_scheduler,
     topic_for_slot,
 )
 
@@ -29,24 +40,55 @@ STATUSES = get_args(PublicationStatus)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
-    worker = PublishingWorker()
-
-    # Single-process only: anything still in_progress is a crashed publish.
-    for job in worker.recover_interrupted_jobs():
-        logger.warning("Recovered job %s -> outcome_unknown. Check LinkedIn.", job.job_id)
-
-    scheduler = build_scheduler(worker) if settings.scheduler_enabled else None
-    if scheduler:
-        scheduler.start()
-        logger.info("Scheduler started (publishing_enabled=%s)", worker.publishing_enabled)
-
-    app.state.worker = worker
-    app.state.scheduler = scheduler
+    process_lock = SQLiteProcessOwnershipLock(
+        database_path=settings.resolved_database_path
+    )
+    process_lock.acquire()
+    scheduler = None
+    scheduler_started = False
     try:
+        app.state.process_lock = process_lock
+        worker = PublishingWorker()
+
+        # Recover interrupted publishers before any scheduled work is dispatched.
+        for job in worker.recover_interrupted_jobs():
+            logger.warning(
+                "Recovered job %s -> outcome_unknown. Check LinkedIn.",
+                job.job_id,
+            )
+
+        recovered_retries = worker.repository.recover_stale_scheduled_retries()
+        if recovered_retries:
+            logger.warning(
+                "Recovered %d interrupted scheduled retries.",
+                recovered_retries,
+            )
+
+        recovered_slots = worker.repository.recover_stale_scheduled_slots()
+        if recovered_slots:
+            logger.warning(
+                "Recovered %d interrupted scheduled slots.",
+                recovered_slots,
+            )
+
+        scheduler = (
+            build_scheduler(worker) if settings.scheduler_enabled else None
+        )
+        if scheduler:
+            scheduler.start()
+            scheduler_started = True
+            logger.info(
+                "Scheduler started (publishing_enabled=%s)",
+                worker.publishing_enabled,
+            )
+
+        app.state.worker = worker
+        app.state.scheduler = scheduler
         yield
     finally:
-        if scheduler:
-            scheduler.shutdown(wait=False)
+        if scheduler and scheduler_started:
+            await shutdown_scheduler(scheduler)
+        process_lock.release()
 
 
 app = FastAPI(title=get_settings().app_name, lifespan=lifespan)
@@ -156,3 +198,33 @@ async def publish_pending_job(job_id: str, request: Request):
         return await worker.run_once(idempotency_key=job.idempotency_key)
     except LinkedInConfigurationError as exc:
         raise HTTPException(503, str(exc)) from None
+
+
+@app.post(
+    "/jobs/{job_id}/resolve",
+    response_model=JobOut,
+    dependencies=[Depends(require_admin)],
+)
+def resolve_outcome_unknown_job(
+    job_id: str,
+    request: Request,
+    body: OutcomeUnknownResolutionRequest,
+):
+    """Manually resolve an ambiguous job without contacting LinkedIn."""
+    repository = _worker(request).repository
+    try:
+        if isinstance(body, ResolveAsPublishedRequest):
+            return repository.resolve_outcome_unknown_as_published(
+                job_id,
+                body.linkedin_post_id,
+            )
+        return repository.resolve_outcome_unknown_as_failed(job_id)
+    except PublicationJobNotFoundError:
+        raise HTTPException(404, "Job not found.") from None
+    except InvalidPublicationStateError:
+        raise HTTPException(
+            409,
+            "Only outcome_unknown jobs can be resolved.",
+        ) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None

@@ -1,6 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier
 from typing import cast
@@ -9,11 +9,13 @@ import pytest
 
 from app.database.publishing_repository import (
     InvalidPublicationStateError,
+    InvalidScheduledRetryStateError,
     PublicationErrorCode,
     PublicationJob,
     PublicationJobConflictError,
     PublicationJobNotFoundError,
     PublicationStatus,
+    ScheduledRetryNotFoundError,
     PublishingRepository,
 )
 
@@ -329,4 +331,286 @@ def test_unsupported_status_is_rejected(
     with pytest.raises(ValueError, match="Unsupported publication status"):
         repository.list_jobs_by_status(
             cast(PublicationStatus, "not-a-status")
+        )
+
+
+def test_scheduled_retry_persists_across_repository_recreation(
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'retry.sqlite3').as_posix()}"
+    first_repository = PublishingRepository(database_url)
+    retry_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+
+    created = first_repository.create_or_update_scheduled_retry(
+        "post:2026-12-04",
+        "Original topic",
+        1,
+        retry_at,
+    )
+    duplicate = first_repository.create_or_update_scheduled_retry(
+        "post:2026-12-04",
+        "Replacement topic",
+        1,
+        retry_at + timedelta(minutes=10),
+    )
+    reopened = PublishingRepository(database_url)
+
+    assert duplicate == created
+    assert reopened.get_scheduled_retry(created.idempotency_key) == created
+    assert created.topic == "Original topic"
+    assert created.next_retry_at == retry_at
+    assert created.state == "scheduled"
+
+
+def test_scheduled_retry_cannot_be_claimed_before_due(
+    repository: PublishingRepository,
+) -> None:
+    retry_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    repository.create_or_update_scheduled_retry(
+        "post:future",
+        "Original topic",
+        1,
+        retry_at,
+    )
+
+    assert repository.claim_due_scheduled_retry(
+        "post:future",
+        now=retry_at - timedelta(seconds=1),
+    ) is None
+    claimed = repository.claim_due_scheduled_retry(
+        "post:future",
+        now=retry_at,
+    )
+
+    assert claimed is not None
+    assert claimed.state == "running"
+
+
+def test_concurrent_retry_claims_only_return_one_claim(
+    repository: PublishingRepository,
+) -> None:
+    due_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    repository.create_or_update_scheduled_retry(
+        "post:concurrent",
+        "Original topic",
+        1,
+        due_at,
+    )
+    barrier = Barrier(2)
+
+    def claim_retry():
+        barrier.wait(timeout=5)
+        return repository.claim_due_scheduled_retry(
+            "post:concurrent",
+            now=due_at,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        claims = list(executor.map(lambda _: claim_retry(), range(2)))
+
+    assert sum(claim is not None for claim in claims) == 1
+
+
+def test_scheduled_retry_budget_is_preserved_and_exhausted_record_is_terminal(
+    repository: PublishingRepository,
+) -> None:
+    first_retry_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    second_retry_at = datetime(2026, 12, 4, 8, 20, tzinfo=timezone.utc)
+    repository.create_or_update_scheduled_retry(
+        "post:budget",
+        "Original topic",
+        1,
+        first_retry_at,
+    )
+
+    first_claim = repository.claim_due_scheduled_retry(
+        "post:budget",
+        now=first_retry_at,
+    )
+    assert first_claim is not None
+    second = repository.schedule_next_retry(
+        "post:budget",
+        2,
+        second_retry_at,
+    )
+    assert second.retry_number == 2
+
+    second_claim = repository.claim_due_scheduled_retry(
+        "post:budget",
+        now=second_retry_at,
+    )
+    assert second_claim is not None
+    exhausted = repository.mark_scheduled_retry_exhausted("post:budget")
+
+    replay = repository.create_or_update_scheduled_retry(
+        "post:budget",
+        "A different topic must not replace the original",
+        1,
+        first_retry_at,
+    )
+
+    assert exhausted.state == "exhausted"
+    assert exhausted.next_retry_at is None
+    assert replay == exhausted
+    assert replay.retry_number == 2
+    assert replay.topic == "Original topic"
+    assert repository.list_recoverable_scheduled_retries() == []
+    with pytest.raises(InvalidScheduledRetryStateError):
+        repository.schedule_next_retry(
+            "post:budget",
+            2,
+            second_retry_at,
+        )
+
+
+def test_startup_recovery_requeues_running_retry_without_resetting_attempt(
+    repository: PublishingRepository,
+) -> None:
+    due_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    repository.create_or_update_scheduled_retry(
+        "post:interrupted",
+        "Original topic",
+        1,
+        due_at,
+    )
+    assert repository.claim_due_scheduled_retry(
+        "post:interrupted",
+        now=due_at,
+    ) is not None
+
+    assert repository.recover_stale_scheduled_retries() == 1
+    recovered = repository.get_scheduled_retry("post:interrupted")
+
+    assert recovered is not None
+    assert recovered.state == "scheduled"
+    assert recovered.retry_number == 1
+    assert recovered.topic == "Original topic"
+    assert recovered.next_retry_at == due_at
+
+
+@pytest.mark.parametrize(
+    ("terminal_method", "terminal_state"),
+    [
+        ("mark_scheduled_retry_completed", "completed"),
+        ("mark_scheduled_retry_stopped", "stopped"),
+    ],
+)
+def test_scheduled_retry_terminal_states_are_persisted(
+    repository: PublishingRepository,
+    terminal_method: str,
+    terminal_state: str,
+) -> None:
+    retry_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    repository.create_or_update_scheduled_retry(
+        f"post:{terminal_state}",
+        "Original topic",
+        1,
+        retry_at,
+    )
+
+    terminal = getattr(repository, terminal_method)(f"post:{terminal_state}")
+
+    assert terminal.state == terminal_state
+    assert terminal.next_retry_at is None
+    assert repository.claim_due_scheduled_retry(
+        terminal.idempotency_key,
+        now=retry_at + timedelta(days=1),
+    ) is None
+
+
+def test_scheduled_slot_intent_persists_across_repository_recreation(
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite:///{(tmp_path / 'slots.sqlite3').as_posix()}"
+    scheduled_at = datetime(
+        2026,
+        11,
+        1,
+        1,
+        30,
+        tzinfo=timezone(timedelta(hours=-7)),
+    )
+    second_fall_back_time = datetime(
+        2026,
+        11,
+        1,
+        1,
+        30,
+        tzinfo=timezone(timedelta(hours=-8)),
+    )
+    first_repository = PublishingRepository(database_url)
+
+    created = first_repository.create_scheduled_slot(
+        "post:2026-11-01",
+        "Original topic",
+        scheduled_at,
+        "America/Los_Angeles",
+    )
+    duplicate = first_repository.create_scheduled_slot(
+        "post:2026-11-01",
+        "Original topic",
+        second_fall_back_time,
+        "America/Los_Angeles",
+    )
+    reopened = PublishingRepository(database_url)
+
+    assert duplicate == created
+    assert reopened.get_scheduled_slot(created.idempotency_key) == created
+    assert created.topic == "Original topic"
+    assert created.scheduled_at == scheduled_at.astimezone(timezone.utc)
+    assert created.timezone == "America/Los_Angeles"
+    assert created.state == "scheduled"
+
+
+def test_scheduled_slot_claim_is_atomic_and_requires_due_time(
+    repository: PublishingRepository,
+) -> None:
+    scheduled_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    key = "post:UTC:2026-12-04T08:10:00+00:00"
+    repository.create_scheduled_slot(key, "Original topic", scheduled_at, "UTC")
+    assert repository.claim_scheduled_slot(
+        key,
+        now=scheduled_at - timedelta(seconds=1),
+    ) is None
+    barrier = Barrier(2)
+
+    def claim_slot():
+        barrier.wait(timeout=5)
+        return repository.claim_scheduled_slot(key, now=scheduled_at)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        claims = list(executor.map(lambda _: claim_slot(), range(2)))
+
+    assert sum(claim is not None for claim in claims) == 1
+    assert next(claim for claim in claims if claim is not None).state == "running"
+
+
+def test_startup_requeues_running_slot_without_changing_identity(
+    repository: PublishingRepository,
+) -> None:
+    scheduled_at = datetime(2026, 12, 4, 8, 10, tzinfo=timezone.utc)
+    key = "post:UTC:2026-12-04T08:10:00+00:00"
+    repository.create_scheduled_slot(key, "Original topic", scheduled_at, "UTC")
+    assert repository.claim_scheduled_slot(key, now=scheduled_at) is not None
+
+    assert repository.recover_stale_scheduled_slots() == 1
+    recovered = repository.get_scheduled_slot(key)
+
+    assert recovered is not None
+    assert recovered.state == "scheduled"
+    assert recovered.topic == "Original topic"
+    assert recovered.scheduled_at == scheduled_at
+
+
+def test_retry_rejects_missing_records_and_naive_datetimes(
+    repository: PublishingRepository,
+) -> None:
+    with pytest.raises(ScheduledRetryNotFoundError):
+        repository.mark_scheduled_retry_stopped("missing-retry")
+    with pytest.raises(ValueError, match="timezone"):
+        repository.create_or_update_scheduled_retry(
+            "post:naive",
+            "Original topic",
+            1,
+            datetime(2026, 12, 4, 8, 10),
         )
