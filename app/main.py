@@ -187,7 +187,7 @@ async def publish_pending_job(job_id: str, request: Request):
     if job.status != "pending":
         raise HTTPException(409, f"Job is {job.status}; only pending jobs can be published.")
     if not worker.publishing_enabled:
-        raise HTTPException(409, "Publishing is disabled (PUBLISHING_ENABLED=false).")
+        raise HTTPException(409, "Publishing is disabled (PUBLISHING_ENABLED=true).")
     try:
         return await worker.run_once(idempotency_key=job.idempotency_key)
     except LinkedInConfigurationError as exc:

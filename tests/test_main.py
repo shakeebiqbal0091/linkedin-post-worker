@@ -282,7 +282,7 @@ async def test_lifespan_starts_and_shuts_down_configured_scheduler(
     events: list[object] = []
 
     class FakeWorker:
-        publishing_enabled = False
+        publishing_enabled = True
 
         def __init__(self) -> None:
             self.repository = SimpleNamespace(

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import true
 
 from app.database.paths import configured_database_path, resolve_database_path
 
@@ -34,7 +35,7 @@ class Settings(BaseSettings):
     linkedin_person_urn: str = ""
 
     # Publishing
-    publishing_enabled: bool = False
+    publishing_enabled: bool = true
     publish_timezone: str = "Asia/Karachi"
     publish_hour: int = 10
     publish_minute: int = 0
