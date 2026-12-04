@@ -25,6 +25,7 @@ class AIService:
         system_prompt: str,
         user_prompt: str,
         response_format: ResponseFormatJSONSchema | None = None,
+        temperature: float = 0.2,
     ) -> str:
         response = await self.client.chat.completions.create(
             model=self.generation_model,

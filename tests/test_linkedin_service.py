@@ -191,3 +191,12 @@ async def test_publish_post_rejects_success_without_post_id(
         match="did not return a post ID",
     ):
         await service.publish_post("A test post")
+
+
+def test_to_little_text_escapes_reserved_characters_and_keeps_hashtags() -> None:
+    assert linkedin_service.to_little_text("MCP (Model Context Protocol)") == (
+        "MCP \\(Model Context Protocol\\)"
+    )
+    assert linkedin_service.to_little_text("Hi #AI #MCP") == (
+        "Hi {hashtag|\\#|AI} {hashtag|\\#|MCP}"
+    )

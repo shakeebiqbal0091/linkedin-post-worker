@@ -5,6 +5,17 @@ import httpx
 
 from app.config import get_settings
 
+_RESERVED_CHARS = re.compile(r"[\\|{}@\[\]()<>#*_~]")
+_ESCAPED_HASHTAG = re.compile(r"\\#(\w+)")
+
+
+def to_little_text(text: str) -> str:
+    """Escape LinkedIn 'little text' markup; keep #tags as real hashtags."""
+    escaped = _RESERVED_CHARS.sub(lambda m: "\\" + m.group(0), text)
+    return _ESCAPED_HASHTAG.sub(
+        lambda m: "{hashtag|\\#|" + m.group(1) + "}", escaped
+    )
+
 
 class LinkedInServiceError(Exception):
     """Base exception for LinkedIn publishing failures."""
@@ -85,7 +96,7 @@ class LinkedInService:
         }
         payload: dict[str, Any] = {
             "author": self._person_urn,
-            "commentary": content.strip(),
+            "commentary": to_little_text(content.strip()),
             "visibility": "PUBLIC",
             "distribution": {
                 "feedDistribution": "MAIN_FEED",

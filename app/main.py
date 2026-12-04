@@ -8,12 +8,12 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 
 from app.agents.publishing_worker import PublishingWorker
 from app.config import get_settings
+from app.database.process_lock import SQLiteProcessOwnershipLock
 from app.database.publishing_repository import (
     InvalidPublicationStateError,
     PublicationJobNotFoundError,
     PublicationStatus,
 )
-from app.database.process_lock import SQLiteProcessOwnershipLock
 from app.schemas.job import (
     JobOut,
     OutcomeUnknownResolutionRequest,
@@ -22,9 +22,8 @@ from app.schemas.job import (
 )
 from app.services.linkedin_service import LinkedInConfigurationError
 from app.services.scheduler import (
-    SCHEDULE_JOB_ID,
+    SCHEDULER_JOB_ID,
     build_scheduler,
-    shutdown_scheduler,
     topic_for_slot,
 )
 
@@ -50,7 +49,6 @@ async def lifespan(app: FastAPI):
         app.state.process_lock = process_lock
         worker = PublishingWorker()
 
-        # Recover interrupted publishers before any scheduled work is dispatched.
         for job in worker.recover_interrupted_jobs():
             logger.warning(
                 "Recovered job %s -> outcome_unknown. Check LinkedIn.",
@@ -87,7 +85,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         if scheduler and scheduler_started:
-            await shutdown_scheduler(scheduler)
+            scheduler.shutdown(wait=False)
         process_lock.release()
 
 
@@ -114,9 +112,9 @@ def health(request: Request) -> dict:
     scheduler = request.app.state.scheduler
     next_run = None
     if scheduler:
-        schedule = scheduler.get_job(SCHEDULE_JOB_ID)
-        if schedule and schedule.next_run_time:
-            next_run = schedule.next_run_time.isoformat()
+        job = scheduler.get_job(SCHEDULER_JOB_ID)
+        if job and job.next_run_time:
+            next_run = job.next_run_time.isoformat()
     return {
         "app": get_settings().app_name,
         "publishing_enabled": worker.publishing_enabled,
@@ -161,14 +159,11 @@ def get_job(job_id: str, request: Request):
     dependencies=[Depends(require_admin)],
 )
 async def publish_now(request: Request, body: PublishNowRequest | None = None):
-    """Generate and (if publishing is enabled) publish immediately.
-
-    Uses a unique key, so it is independent of the scheduled slot.
-    """
     topic = (body.topic if body else None) or topic_for_slot()
     try:
         return await _worker(request).run_once(
-            idempotency_key=f"manual:{uuid4()}", topic=topic
+            idempotency_key=f"manual:{uuid4()}",
+            topic=topic,
         )
     except LinkedInConfigurationError as exc:
         raise HTTPException(503, str(exc)) from None
@@ -185,7 +180,6 @@ async def publish_now(request: Request, body: PublishNowRequest | None = None):
     dependencies=[Depends(require_admin)],
 )
 async def publish_pending_job(job_id: str, request: Request):
-    """Approve and publish a saved pending draft."""
     worker = _worker(request)
     job = worker.repository.get_job_by_id(job_id)
     if job is None:
@@ -210,7 +204,6 @@ def resolve_outcome_unknown_job(
     request: Request,
     body: OutcomeUnknownResolutionRequest,
 ):
-    """Manually resolve an ambiguous job without contacting LinkedIn."""
     repository = _worker(request).repository
     try:
         if isinstance(body, ResolveAsPublishedRequest):

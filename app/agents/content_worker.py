@@ -109,6 +109,10 @@ class LinkedInContentWorker:
     async def generate_post(
         self,
         topic: str | None = None,
+        *,
+        feedback: list[str] | None = None,
+        recent_hooks: list[str] | None = None,
+        temperature: float = 0.2,
     ) -> LinkedInPost:
         selected_topic = topic or CONTENT_TOPICS[0]
         classification = await self.prompt_guard.classify_prompt(selected_topic)

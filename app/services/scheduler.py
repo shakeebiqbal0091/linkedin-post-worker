@@ -1,292 +1,234 @@
 import asyncio
 import logging
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from weakref import WeakKeyDictionary
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from apscheduler.events import (
-    EVENT_JOB_SUBMITTED,
-    EVENT_SCHEDULER_SHUTDOWN,
-    JobSubmissionEvent,
-)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.date import DateTrigger
 
-from app.agents.content_worker import CONTENT_TOPICS
-from app.agents.publishing_worker import PublishingWorker
+from app.agents.content_worker import CONTENT_TOPICS, LinkedInContentWorker
 from app.config import get_settings
 from app.database.publishing_repository import (
-    MAX_SCHEDULED_RETRIES,
-    ScheduledRetry,
-    ScheduledSlot,
+    PublicationJob,
+    PublicationJobConflictError,
+    PublishingRepository,
 )
+from app.schemas.post import LinkedInPost
+from app.services import linkedin_service as li
+from app.agents.quality_checker import check_post
+from app.services.duplicate_checker import find_duplicate, opening_line, recent_post_texts
 
 logger = logging.getLogger(__name__)
 
-SCHEDULE_JOB_ID = "weekly-posts"
-MAX_RETRIES = MAX_SCHEDULED_RETRIES
-RETRY_DELAY = timedelta(minutes=10)
-MISFIRE_GRACE_SECONDS = 6 * 60 * 60
+SCHEDULER_JOB_ID = "linkedin_publish_cycle"
+PUBLISH_DAYS = "mon,wed,fri"
+LINKEDIN_MAX_CHARS = 3000
+GENERATION_ATTEMPTS = 3
+MISFIRE_GRACE_SECONDS = 6 * 3600  # still publish if the machine wakes up late
 
 
-@dataclass
-class _SchedulerRuntime:
-    active_tasks: set[asyncio.Task] = field(default_factory=set)
-    shutdown_complete: asyncio.Event = field(default_factory=asyncio.Event)
+class ContentGenerationError(Exception):
+    """Raised when no valid post could be generated for a slot."""
 
 
-_SCHEDULER_RUNTIMES = WeakKeyDictionary()
+def slot_key(local_date: date) -> str:
+    """One idempotency key per calendar day => at most one post per slot."""
+    return f"slot-{local_date.isoformat()}"
 
 
-async def shutdown_scheduler(scheduler: AsyncIOScheduler) -> None:
-    runtime = _SCHEDULER_RUNTIMES.get(scheduler)
-    scheduler.shutdown(wait=False)
-    if runtime is None:
-        return
-
-    await runtime.shutdown_complete.wait()
-    active_tasks = tuple(runtime.active_tasks)
-    if active_tasks:
-        await asyncio.gather(*active_tasks, return_exceptions=True)
-    _SCHEDULER_RUNTIMES.pop(scheduler, None)
+def topic_for_date(local_date: date) -> str:
+    """Rotate topics deterministically: 3 slots/week through all topics."""
+    week_index = (local_date.toordinal() - 1) // 7  # weeks start on Monday
+    slot_in_week = min(local_date.weekday() // 2, 2)  # Mon/Wed/Fri -> 0/1/2
+    return CONTENT_TOPICS[(week_index * 3 + slot_in_week) % len(CONTENT_TOPICS)]
 
 
 def topic_for_slot(now: datetime | None = None) -> str:
-    """Deterministic rotation: 3 posts/week walk through CONTENT_TOPICS.
-
-    Mon=0, Wed=1, Fri=2 within the ISO week. With 9 topics this cycles
-    every 3 weeks and needs no DB lookup.
-    """
-    tz = ZoneInfo(get_settings().publish_timezone)
-    local = (now or datetime.now(tz)).astimezone(tz)
-    _, iso_week, iso_weekday = local.isocalendar()
-    slot_in_week = min((iso_weekday - 1) // 2, 2)
-    return CONTENT_TOPICS[(iso_week * 3 + slot_in_week) % len(CONTENT_TOPICS)]
-
-
-def scheduled_slot_key(scheduled_at: datetime, timezone_name: str) -> str:
-    """Keep the legacy once-per-local-day key, anchored to the scheduled fire."""
-    if scheduled_at.tzinfo is None or scheduled_at.utcoffset() is None:
-        raise ValueError("Scheduled fire time must include a timezone.")
-    tz = ZoneInfo(timezone_name)
-    local_time = scheduled_at.astimezone(tz)
-    return f"post:{local_time.date().isoformat()}"
-
-
-def build_scheduler(worker: PublishingWorker) -> AsyncIOScheduler:
+    """Return the deterministic topic for the current local publishing slot."""
     settings = get_settings()
     tz = ZoneInfo(settings.publish_timezone)
+    local_now = now or datetime.now(tz)
+    if local_now.tzinfo is None:
+        local_now = local_now.replace(tzinfo=tz)
+    return topic_for_date(local_now.astimezone(tz).date())
 
-    scheduler = AsyncIOScheduler(
-        timezone=tz,
-        job_defaults={
-            "coalesce": True,
-            "max_instances": 1,
-            "misfire_grace_time": MISFIRE_GRACE_SECONDS,
-        },
-    )
-    runtime = _SchedulerRuntime()
-    _SCHEDULER_RUNTIMES[scheduler] = runtime
 
-    def on_scheduler_shutdown(_event) -> None:
-        runtime.shutdown_complete.set()
+def compose_post_text(post: LinkedInPost) -> str:
+    hashtags = []
+    for tag in post.hashtags:
+        cleaned = "".join(ch for ch in tag if ch.isalnum())
+        if cleaned:
+            hashtags.append(f"#{cleaned}")
 
-    scheduler.add_listener(on_scheduler_shutdown, EVENT_SCHEDULER_SHUTDOWN)
-
-    def track_job(function):
-        async def tracked(*args, **kwargs):
-            task = asyncio.current_task()
-            if task is not None:
-                runtime.active_tasks.add(task)
-            try:
-                await function(*args, **kwargs)
-            finally:
-                if task is not None:
-                    runtime.active_tasks.discard(task)
-
-        return tracked
-
-    cron_trigger = CronTrigger(
-        day_of_week=settings.publish_days,
-        hour=settings.publish_hour,
-        minute=settings.publish_minute,
-        timezone=tz,
-    )
-    slot_execution_lock = asyncio.Lock()
-
-    def retry_job_id(key: str) -> str:
-        return f"retry-{key}"
-
-    def slot_job_id(key: str) -> str:
-        return f"slot-{key}"
-
-    def ensure_slot(scheduled_at: datetime) -> ScheduledSlot:
-        local_time = scheduled_at.astimezone(tz)
-        key = scheduled_slot_key(local_time, tz.key)
-        return worker.repository.create_scheduled_slot(
-            key,
-            topic_for_slot(local_time),
-            local_time,
-            tz.key,
+    parts = [post.content.strip(), post.call_to_action.strip(), " ".join(hashtags)]
+    text = "\n\n".join(part for part in parts if part)
+    if len(text) > LINKEDIN_MAX_CHARS:
+        raise ValueError(
+            f"Composed post is {len(text)} characters; limit is {LINKEDIN_MAX_CHARS}."
         )
+    return text
 
-    def register_retry(retry: ScheduledRetry) -> None:
-        if retry.state != "scheduled" or retry.next_retry_at is None:
-            return
-        now = datetime.now(timezone.utc)
-        run_at = max(retry.next_retry_at, now)
-        scheduler.add_job(
-            tracked_retry_runner,
-            DateTrigger(run_date=run_at),
-            args=[retry.idempotency_key],
-            id=retry_job_id(retry.idempotency_key),
-            replace_existing=True,
-            misfire_grace_time=600,
-        )
 
-    async def run_scheduled_slot(key: str) -> None:
-        async with slot_execution_lock:
-            slot = worker.repository.claim_scheduled_slot(
-                key,
-                now=datetime.now(timezone.utc),
-            )
-            if slot is None:
-                logger.info("Scheduled slot %s is already claimed or finished", key)
-                return
+async def _generate_text(topic: str, repository: PublishingRepository) -> str:
+    recent = await asyncio.to_thread(recent_post_texts, repository)
+    recent_hooks = [opening_line(text) for text in recent[:10]]
+    worker = LinkedInContentWorker()
+    feedback: list[str] = []
+    last_issues: list[str] = []
 
-            next_fire_time = cron_trigger.get_next_fire_time(
-                slot.scheduled_at.astimezone(tz),
-                datetime.now(tz),
-            )
-            if next_fire_time is not None:
-                register_slot(ensure_slot(next_fire_time))
-
-            existing_retry = worker.repository.get_scheduled_retry(key)
-            if existing_retry is not None:
-                if existing_retry.state in {"scheduled", "running"}:
-                    worker.repository.mark_scheduled_slot_retry_scheduled(key)
-                    register_retry(existing_retry)
-                else:
-                    worker.repository.mark_scheduled_slot_stopped(key)
-                logger.info(
-                    "Slot %s already has retry state %s; skipping initial execution",
-                    key,
-                    existing_retry.state,
-                )
-                return
-
-            try:
-                job = await worker.run_once(
-                    idempotency_key=slot.idempotency_key,
-                    topic=slot.topic,
-                )
-            except Exception:
-                logger.exception("Scheduled slot %s failed", key)
-                retry = worker.repository.create_or_update_scheduled_retry(
-                    key,
-                    slot.topic,
-                    1,
-                    datetime.now(timezone.utc) + RETRY_DELAY,
-                )
-                worker.repository.mark_scheduled_slot_retry_scheduled(key)
-                register_retry(retry)
-            else:
-                if job.status in {"failed", "outcome_unknown", "in_progress"}:
-                    worker.repository.mark_scheduled_slot_stopped(key)
-                else:
-                    worker.repository.mark_scheduled_slot_completed(key)
-                logger.info(
-                    "Slot %s finished: job=%s status=%s error=%s",
-                    key,
-                    job.job_id,
-                    job.status,
-                    job.error_code,
-                )
-
-    def register_slot(slot: ScheduledSlot) -> None:
-        if slot.state != "scheduled":
-            return
-        now = datetime.now(timezone.utc)
-        scheduler.add_job(
-            tracked_slot_runner,
-            DateTrigger(run_date=max(slot.scheduled_at, now)),
-            args=[slot.idempotency_key],
-            id=slot_job_id(slot.idempotency_key),
-            replace_existing=True,
-            misfire_grace_time=None,
-        )
-
-    # The submission listener captures the scheduled fire time before this no-op runs.
-    async def slot_wakeup() -> None:
-        return
-
-    async def run_retry(key: str) -> None:
-        retry = worker.repository.claim_due_scheduled_retry(
-            key,
-            now=datetime.now(timezone.utc),
-        )
-        if retry is None:
-            return
-
+    for attempt in range(1, GENERATION_ATTEMPTS + 1):
         try:
-            job = await worker.run_once(
-                idempotency_key=retry.idempotency_key,
-                topic=retry.topic,
+            post = await worker.generate_post(
+                topic=topic,
+                feedback=feedback or None,
+                recent_hooks=recent_hooks,
+                temperature=0.2 if attempt == 1 else 0.7,
             )
-        except Exception:
-            logger.exception(
-                "Scheduled retry %d failed for slot %s",
-                retry.retry_number,
-                retry.idempotency_key,
-            )
-            if retry.retry_number >= MAX_RETRIES:
-                worker.repository.mark_scheduled_retry_exhausted(
-                    retry.idempotency_key
-                )
-                return
-            next_retry = worker.repository.schedule_next_retry(
-                retry.idempotency_key,
-                retry.retry_number + 1,
-                datetime.now(timezone.utc) + RETRY_DELAY,
-            )
-            register_retry(next_retry)
-            return
+            text = compose_post_text(post)
+        except Exception as exc:  # provider, JSON or length failures
+            logger.warning("Generation attempt %d/%d failed for %r: %s",
+                           attempt, GENERATION_ATTEMPTS, topic, exc)
+            last_issues = [str(exc)]
+            if isinstance(exc, ValueError):
+                feedback = [f"The previous draft was invalid: {exc}"]
+            if attempt < GENERATION_ATTEMPTS:
+                await asyncio.sleep(2)
+            continue
 
-        if job.status in {"failed", "outcome_unknown", "in_progress"}:
-            worker.repository.mark_scheduled_retry_stopped(
-                retry.idempotency_key
-            )
-        else:
-            worker.repository.mark_scheduled_retry_completed(
-                retry.idempotency_key
-            )
+        issues = list(check_post(post).issues)
+        duplicate = find_duplicate(text, recent)
+        if duplicate:
+            issues.append(duplicate.reason)
 
-    tracked_slot_runner = track_job(run_scheduled_slot)
-    tracked_retry_runner = track_job(run_retry)
+        if not issues:
+            return text
 
-    def on_slot_submitted(event: JobSubmissionEvent) -> None:
-        if event.job_id != SCHEDULE_JOB_ID:
-            return
-        for scheduled_at in event.scheduled_run_times:
-            slot = ensure_slot(scheduled_at)
-            register_slot(slot)
+        logger.warning("Draft %d/%d for %r rejected: %s",
+                       attempt, GENERATION_ATTEMPTS, topic, "; ".join(issues))
+        feedback = issues
+        last_issues = issues
 
-    scheduler.add_listener(on_slot_submitted, EVENT_JOB_SUBMITTED)
+    raise ContentGenerationError(
+        f"No acceptable post for {topic!r} after {GENERATION_ATTEMPTS} attempts: "
+        + "; ".join(last_issues)
+    )
+
+
+async def _publish_job(
+    repository: PublishingRepository,
+    job: PublicationJob,
+) -> PublicationJob | None:
+    # Build the service BEFORE claiming: a config problem must not consume the job.
+    try:
+        service = li.LinkedInService()
+    except li.LinkedInConfigurationError as exc:
+        logger.error("LinkedIn not configured; job %s stays pending: %s", job.job_id, exc)
+        return job
+
+    claimed = await asyncio.to_thread(repository.claim_pending_job, job.job_id)
+    if claimed is None:
+        logger.info("Job %s was claimed by another worker; skipping.", job.job_id)
+        return None
+
+    job_id = claimed.job_id
+    fail = lambda code: asyncio.to_thread(repository.mark_failed, job_id, code)
+    unknown = lambda code: asyncio.to_thread(repository.mark_outcome_unknown, job_id, code)
+
+    try:
+        post_id = await service.publish_post(claimed.content)
+    except ValueError:
+        return await fail("invalid_content")
+    except li.LinkedInAuthenticationError:
+        logger.error("LinkedIn rejected the token/permissions. Re-authorize and retry manually.")
+        return await fail("authentication_failed")
+    except li.LinkedInRateLimitError:
+        return await fail("rate_limited")
+    except li.LinkedInTimeoutError:
+        logger.error("Publish timed out; the post may be live. Check LinkedIn manually.")
+        return await unknown("timeout")
+    except li.LinkedInNetworkError:
+        logger.error("Network error mid-request; the post may be live. Check LinkedIn manually.")
+        return await unknown("network_error")
+    except li.LinkedInAPIError as exc:
+        definitive_rejection = exc.status_code is not None and 400 <= exc.status_code < 500
+        return await (fail if definitive_rejection else unknown)("remote_api_error")
+    except Exception:
+        logger.exception("Unexpected error while publishing job %s", job_id)
+        return await unknown("unknown_error")
+
+    try:
+        published = await asyncio.to_thread(repository.mark_published, job_id, post_id)
+    except Exception:
+        # The post IS live; never leave the job claimable.
+        logger.exception("Published %s but could not record it for job %s", post_id, job_id)
+        return await unknown("outcome_uncertain")
+
+    logger.info("Published job %s as %s", job_id, post_id)
+    return published
+
+
+async def run_publish_cycle(
+    now: datetime | None = None,
+    repository: PublishingRepository | None = None,
+) -> PublicationJob | None:
+    """Generate (once per slot) and publish today's post. Safe to call repeatedly."""
+    settings = get_settings()
+    repository = repository or PublishingRepository()
+    local_date = (now or datetime.now(ZoneInfo(settings.publish_timezone))).date()
+    key = slot_key(local_date)
+
+    job = await asyncio.to_thread(repository.get_job_by_idempotency_key, key)
+    if job is None:
+        topic = topic_for_date(local_date)
+        text = await _generate_text(topic, repository)
+        try:
+            job = await asyncio.to_thread(repository.create_job, text, topic, key)
+        except PublicationJobConflictError:  # scheduler and /run raced; use the winner
+            job = await asyncio.to_thread(repository.get_job_by_idempotency_key, key)
+        logger.info("Prepared job %s for slot %s (topic: %s)", job.job_id, key, topic)
+
+    if job.status != "pending":
+        logger.info("Slot %s already %s; nothing to do.", key, job.status)
+        return job
+
+    if not settings.publishing_enabled:
+        logger.info("Draft mode: job %s saved as pending, not published.", job.job_id)
+        return job
+
+    return await _publish_job(repository, job)
+
+
+def recover_interrupted_jobs(repository: PublishingRepository) -> int:
+    """Single-process app: any in_progress job at startup is from a crash."""
+    jobs = repository.list_jobs_by_status("in_progress")
+    for job in jobs:
+        repository.mark_outcome_unknown(job.job_id, "outcome_uncertain")
+        logger.warning("Job %s was interrupted; marked outcome_unknown (check LinkedIn).", job.job_id)
+    return len(jobs)
+
+
+async def _scheduled_run() -> None:
+    try:
+        await run_publish_cycle()
+    except Exception:
+        logger.exception("Scheduled publish cycle failed")
+
+
+def build_scheduler(_worker=None) -> AsyncIOScheduler:
+    settings = get_settings()
+    scheduler = AsyncIOScheduler(timezone=settings.publish_timezone)
     scheduler.add_job(
-        slot_wakeup,
-        cron_trigger,
-        id=SCHEDULE_JOB_ID,
+        _scheduled_run,
+        CronTrigger(
+            day_of_week=PUBLISH_DAYS,
+            hour=settings.publish_hour,
+            minute=settings.publish_minute,
+            timezone=settings.publish_timezone,
+        ),
+        id=SCHEDULER_JOB_ID,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=MISFIRE_GRACE_SECONDS,
         replace_existing=True,
     )
-    now = datetime.now(tz)
-    first_fire_time = cron_trigger.get_next_fire_time(None, now)
-    if first_fire_time is not None:
-        register_slot(ensure_slot(first_fire_time))
-
-    for slot in worker.repository.list_recoverable_scheduled_slots():
-        register_slot(slot)
-    for retry in worker.repository.list_recoverable_scheduled_retries():
-        register_retry(retry)
     return scheduler
